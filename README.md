@@ -108,7 +108,7 @@ final part = await alpr.recognize(photoBytes, region: const AlprRegion(left: 0.2
 
 ### Live camera frames
 
-For a camera stream, send one frame at a time with `recognizeFrame`. The frame format is `bgra8888` on iOS and `yuv420` on Android, which is what the `camera` package delivers with `ImageFormatGroup`:
+For a camera stream, send one frame at a time with `recognizeFrame`. On Android the plugin passes the YUV planes to the SDK, which converts them natively, so no bitmap is made. The frame format is `bgra8888` on iOS and `yuv420` on Android, which is what the `camera` package delivers with `ImageFormatGroup`:
 
 ```dart
 final controller = CameraController(

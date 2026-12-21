@@ -23,7 +23,7 @@ class AlprEngine {
 
   static Future<Alpr> _create() async {
     try {
-      return await Alpr.create(license: demoLicense());
+      return await Alpr.create(license: demoLicense(), threads: 4);
     } catch (_) {
       _engine = null;
       rethrow;

@@ -9,10 +9,9 @@ import ai.qazsmartvision.alprsdk.AlprThresholds
 import ai.qazsmartvision.alprsdk.Box
 import ai.qazsmartvision.alprsdk.Classification
 import ai.qazsmartvision.alprsdk.PlateScope
+import ai.qazsmartvision.alprsdk.YuvFrame
 import android.content.Context
-import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Matrix
 import android.os.Handler
 import android.os.Looper
 import io.flutter.embedding.engine.plugins.FlutterPlugin
@@ -25,8 +24,8 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Flutter bridge for the ALPR SDK. Calls: `create` (returns a handle), `recognize` (an encoded photo),
- * `recognizeFrame` (a raw camera frame) and `close`. Recognition runs on one background thread;
- * results go back to the main thread.
+ * `recognizeFrame` (a YUV 4:2:0 camera frame, as the camera plugin gives it on Android) and `close`.
+ * Recognition runs on one background thread; results go back to the main thread.
  */
 class QsvalprPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     private lateinit var channel: MethodChannel
@@ -35,9 +34,6 @@ class QsvalprPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     private val nextHandle = AtomicInteger(1)
     private val worker: ExecutorService = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
-
-    /** One plane of a camera frame: its bytes, the bytes per row, and the bytes per pixel. */
-    private class FramePlane(val bytes: ByteArray, val bytesPerRow: Int, val bytesPerPixel: Int)
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         appContext = binding.applicationContext
@@ -67,7 +63,7 @@ class QsvalprPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 val bytes = call.argument<ByteArray>("image") ?: throw IllegalArgumentException("Missing image.")
                 val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                     ?: throw IllegalArgumentException("The image could not be read.")
-                recognizeBitmap(call, bitmap)
+                resultMap(engine(call).recognize(bitmap, options(call), thresholds(call), region(call)))
             }
             "recognizeFrame" -> background(result) { recognizeFrame(call) }
             "close" -> background(result) {
@@ -83,98 +79,58 @@ class QsvalprPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         return engines[handle] ?: throw IllegalArgumentException("The engine was closed.")
     }
 
-    /** A camera frame: converted to an upright bitmap, rotated and mirrored as the caller asks, then recognized. */
+    /** A YUV 4:2:0 camera frame: the SDK converts it, turns it by rotation and mirror, and recognizes it. */
     private fun recognizeFrame(call: MethodCall): Map<String, Any?> {
         val format = call.argument<String>("format") ?: throw IllegalArgumentException("Missing frame format.")
+        if (format != "yuv420") throw IllegalArgumentException("Android camera frames must be yuv420, not $format.")
         val width = call.argument<Int>("width") ?: throw IllegalArgumentException("Missing frame width.")
         val height = call.argument<Int>("height") ?: throw IllegalArgumentException("Missing frame height.")
-        val planes = (call.argument<List<Map<String, Any>>>("planes") ?: throw IllegalArgumentException("Missing planes."))
-            .map { p ->
-                FramePlane(
-                    p["bytes"] as ByteArray,
-                    (p["bytesPerRow"] as Number).toInt(),
-                    (p["bytesPerPixel"] as Number).toInt(),
-                )
-            }
-        val upright = when (format) {
-            "bgra8888" -> bgraToBitmap(planes[0], width, height)
-            "yuv420" -> yuvToBitmap(planes, width, height)
-            else -> throw IllegalArgumentException("Unknown frame format: $format")
-        }
+        val planes = call.argument<List<Map<String, Any>>>("planes")
+            ?: throw IllegalArgumentException("Missing planes.")
+        if (planes.size != 3) throw IllegalArgumentException("A YUV 4:2:0 frame has three planes.")
+        val y = planes[0]
+        val u = planes[1]
+        val v = planes[2]
+        val frame = YuvFrame(
+            width = width,
+            height = height,
+            y = y["bytes"] as ByteArray,
+            yRowStride = (y["bytesPerRow"] as Number).toInt(),
+            u = u["bytes"] as ByteArray,
+            uRowStride = (u["bytesPerRow"] as Number).toInt(),
+            uPixelStride = (u["bytesPerPixel"] as Number).toInt(),
+            v = v["bytes"] as ByteArray,
+            vRowStride = (v["bytesPerRow"] as Number).toInt(),
+            vPixelStride = (v["bytesPerPixel"] as Number).toInt(),
+        )
         val rotation = call.argument<Int>("rotation") ?: 0
         val mirror = call.argument<Boolean>("mirror") ?: false
-        val bitmap = if (rotation == 0 && !mirror) {
-            upright
-        } else {
-            val matrix = Matrix().apply {
-                if (mirror) postScale(-1f, 1f)
-                postRotate(rotation.toFloat())
-            }
-            Bitmap.createBitmap(upright, 0, 0, upright.width, upright.height, matrix, true)
-        }
-        return recognizeBitmap(call, bitmap)
-    }
-
-    private fun bgraToBitmap(plane: FramePlane, width: Int, height: Int): Bitmap {
-        val pixels = IntArray(width * height)
-        for (y in 0 until height) {
-            val row = y * plane.bytesPerRow
-            for (x in 0 until width) {
-                val i = row + x * 4
-                val b = plane.bytes[i].toInt() and 0xFF
-                val g = plane.bytes[i + 1].toInt() and 0xFF
-                val r = plane.bytes[i + 2].toInt() and 0xFF
-                pixels[y * width + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-            }
-        }
-        return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
-    }
-
-    /** YUV 4:2:0 (BT.601, full-range chroma as Android delivers it) to ARGB. */
-    private fun yuvToBitmap(planes: List<FramePlane>, width: Int, height: Int): Bitmap {
-        val yp = planes[0]
-        val up = planes[1]
-        val vp = planes[2]
-        val pixels = IntArray(width * height)
-        for (y in 0 until height) {
-            for (x in 0 until width) {
-                val luma = yp.bytes[y * yp.bytesPerRow + x * yp.bytesPerPixel].toInt() and 0xFF
-                val cy = y / 2
-                val cx = x / 2
-                val u = (up.bytes[cy * up.bytesPerRow + cx * up.bytesPerPixel].toInt() and 0xFF) - 128
-                val v = (vp.bytes[cy * vp.bytesPerRow + cx * vp.bytesPerPixel].toInt() and 0xFF) - 128
-                val r = (luma + 1.402f * v).toInt().coerceIn(0, 255)
-                val g = (luma - 0.344136f * u - 0.714136f * v).toInt().coerceIn(0, 255)
-                val b = (luma + 1.772f * u).toInt().coerceIn(0, 255)
-                pixels[y * width + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-            }
-        }
-        return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
-    }
-
-    private fun recognizeBitmap(call: MethodCall, bitmap: Bitmap): Map<String, Any?> {
-        val alpr = engine(call)
-        val options = AlprOptions(
-            color = call.argument<Boolean>("color") ?: false,
-            makeModel = call.argument<Boolean>("makeModel") ?: false,
-            bodyStyle = call.argument<Boolean>("bodyStyle") ?: false,
-            country = call.argument<Boolean>("country") ?: false,
-            plateScope = if (call.argument<String>("plateScope") == "inVehicle") PlateScope.IN_VEHICLE else PlateScope.ANY,
+        return resultMap(
+            engine(call).recognizeYuv420(frame, rotation, mirror, options(call), thresholds(call), region(call)),
         )
-        val thresholds = AlprThresholds(
-            score = (call.argument<Double>("score") ?: 0.5).toFloat(),
-            iou = (call.argument<Double>("iou") ?: 0.5).toFloat(),
-            minRecognitionScore = call.argument<Double>("minRecognitionScore") ?: 0.1,
+    }
+
+    private fun options(call: MethodCall) = AlprOptions(
+        color = call.argument<Boolean>("color") ?: false,
+        makeModel = call.argument<Boolean>("makeModel") ?: false,
+        bodyStyle = call.argument<Boolean>("bodyStyle") ?: false,
+        country = call.argument<Boolean>("country") ?: false,
+        plateScope = if (call.argument<String>("plateScope") == "inVehicle") PlateScope.IN_VEHICLE else PlateScope.ANY,
+    )
+
+    private fun thresholds(call: MethodCall) = AlprThresholds(
+        score = (call.argument<Double>("score") ?: 0.5).toFloat(),
+        iou = (call.argument<Double>("iou") ?: 0.5).toFloat(),
+        minRecognitionScore = call.argument<Double>("minRecognitionScore") ?: 0.1,
+    )
+
+    private fun region(call: MethodCall): AlprRegion? = call.argument<Map<String, Any>>("region")?.let { r ->
+        AlprRegion(
+            left = (r["left"] as Number).toFloat(),
+            top = (r["top"] as Number).toFloat(),
+            right = (r["right"] as Number).toFloat(),
+            bottom = (r["bottom"] as Number).toFloat(),
         )
-        val region = call.argument<Map<String, Any>>("region")?.let { r ->
-            AlprRegion(
-                left = (r["left"] as Number).toFloat(),
-                top = (r["top"] as Number).toFloat(),
-                right = (r["right"] as Number).toFloat(),
-                bottom = (r["bottom"] as Number).toFloat(),
-            )
-        }
-        return resultMap(alpr.recognize(bitmap, options, thresholds, region))
     }
 
     private fun resultMap(found: AlprResult): Map<String, Any?> = mapOf(
